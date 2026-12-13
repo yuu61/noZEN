@@ -1,4 +1,4 @@
-//! IME の状態の値と、そこから決まる書き込み。
+//! IME の状態の値と、そこから決まる入力モード。
 
 /// IME の変換モード。ビットの意味は IMM32 の `IME_CMODE_*` と同じ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +7,7 @@ pub struct ConversionMode(pub u32);
 impl ConversionMode {
     /// かな（ひらがな・カタカナ）
     pub const NATIVE: u32 = 0x01;
+    /// カタカナ
     pub const KATAKANA: u32 = 0x02;
     /// 全角
     pub const FULLSHAPE: u32 = 0x08;
@@ -31,44 +32,68 @@ impl ConversionMode {
     }
 }
 
-/// IME への書き込み 1 回分。
+/// 入力モード。タスクバーの IME メニューに並ぶ 5 つと、IME オフ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImeWrite {
-    Conversion(ConversionMode),
-    Open(bool),
+pub enum InputMode {
+    /// IME オフ（直接入力）
+    Off,
+    /// ひらがな
+    Hiragana,
+    /// 全角カタカナ
+    FullwidthKatakana,
+    /// 全角英数字
+    FullwidthAlnum,
+    /// 半角カタカナ
+    HalfwidthKatakana,
+    /// 半角英数字
+    HalfwidthAlnum,
 }
 
+/// フォーカスのあるウィンドウの IME の状態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImeState {
+    /// IME がオンか
     pub open: bool,
+    /// 変換モード
     pub conversion: ConversionMode,
 }
 
 impl ImeState {
-    /// 全角英数: IME が開いていて、かなではなく、全角。
+    /// 入力モード。
     #[must_use]
-    pub const fn is_fullwidth_alnum(&self) -> bool {
-        self.open
-            && !self.conversion.has(ConversionMode::NATIVE)
-            && self.conversion.has(ConversionMode::FULLSHAPE)
+    pub const fn mode(&self) -> InputMode {
+        let conversion = self.conversion;
+        match (
+            self.open,
+            conversion.has(ConversionMode::NATIVE),
+            conversion.has(ConversionMode::KATAKANA),
+            conversion.has(ConversionMode::FULLSHAPE),
+        ) {
+            (false, _, _, _) => InputMode::Off,
+            (true, false, _, true) => InputMode::FullwidthAlnum,
+            (true, false, _, false) => InputMode::HalfwidthAlnum,
+            (true, true, false, _) => InputMode::Hiragana,
+            (true, true, true, true) => InputMode::FullwidthKatakana,
+            (true, true, true, false) => InputMode::HalfwidthKatakana,
+        }
     }
 
-    /// 全角英数を半角英数（IME オフ）に戻すために、この順で書き込む内容。
-    ///
-    /// 1. 半角英数: Copilot Keyboard は全角英数からひらがなへの書き込みを拒否するが、
-    ///    半角英数への書き込みは受け付ける（実機で確認）。
-    /// 2. ひらがな: 次に IME をオンにしたときの入力モード。受け付けない IME もある。
-    /// 3. IME オフ
-    ///
-    /// オフにするだけだと変換モードが全角英数のまま残り、次に半角/全角キーで
-    /// IME をオンにすると全角英数に戻ってしまう（Copilot Keyboard で確認）。
+    /// 入力モードが全角英数字か。
     #[must_use]
-    pub const fn revert_writes(&self) -> [ImeWrite; 3] {
-        [
-            ImeWrite::Conversion(self.conversion.to_halfwidth()),
-            ImeWrite::Conversion(self.conversion.to_hiragana()),
-            ImeWrite::Open(false),
-        ]
+    pub const fn is_fullwidth_alnum(&self) -> bool {
+        matches!(self.mode(), InputMode::FullwidthAlnum)
+    }
+
+    /// 全角英数字から半角英数字にするとき、この順に書き込む変換モード。
+    ///
+    /// 半角英数字だけを書くと、IME は直前の全角英数字を「切り替え前のモード」として覚え、
+    /// 次に半角/全角（``Alt+` ``）を押すと全角英数字に戻ってしまう（Copilot Keyboard で確認）。
+    /// 間にひらがなを挟み、半角/全角で ひらがな に戻れるようにする。
+    /// 未確定の文字列は保たれ、続きの英字は半角で入る（Copilot Keyboard と Microsoft IME で確認）。
+    #[must_use]
+    pub const fn halfwidth_alnum_writes(&self) -> [ConversionMode; 3] {
+        let halfwidth = self.conversion.to_halfwidth();
+        [halfwidth, halfwidth.to_hiragana(), halfwidth]
     }
 }
 
@@ -76,18 +101,16 @@ impl ImeState {
 mod tests {
     use super::*;
 
-    // Copilot Keyboard の実測値（ROMAN を立てない）
-    const COPILOT_HIRAGANA: u32 = 0x09;
-    const COPILOT_ZEN_KATA: u32 = 0x0B;
-    const COPILOT_HAN_KATA: u32 = 0x03;
-    const COPILOT_ZEN_EISU: u32 = 0x08;
-    const COPILOT_HAN_EISU: u32 = 0x00;
-    // Microsoft IME で一般的な値（ROMAN を立てる）
-    const MS_HIRAGANA: u32 = 0x19;
-    const MS_ZEN_KATA: u32 = 0x1B;
-    const MS_HAN_KATA: u32 = 0x13;
-    const MS_ZEN_EISU: u32 = 0x18;
-    const MS_HAN_EISU: u32 = 0x10;
+    // Copilot Keyboard と Microsoft IME の実測値（ROMAN を立てない）
+    const HIRAGANA: u32 = 0x09;
+    const ZEN_KATA: u32 = 0x0B;
+    const HAN_KATA: u32 = 0x03;
+    const ZEN_EISU: u32 = 0x08;
+    const HAN_EISU: u32 = 0x00;
+    // ROMAN を立てる IME での値
+    const ROMAN_HIRAGANA: u32 = 0x19;
+    const ROMAN_ZEN_EISU: u32 = 0x18;
+    const ROMAN_HAN_EISU: u32 = 0x10;
 
     fn state(open: bool, conversion: u32) -> ImeState {
         ImeState {
@@ -97,46 +120,36 @@ mod tests {
     }
 
     #[test]
-    fn detects_only_fullwidth_alnum() {
-        assert!(state(true, COPILOT_ZEN_EISU).is_fullwidth_alnum());
-        assert!(state(true, MS_ZEN_EISU).is_fullwidth_alnum());
-        for mode in [
-            COPILOT_HIRAGANA,
-            COPILOT_ZEN_KATA,
-            COPILOT_HAN_KATA,
-            COPILOT_HAN_EISU,
-            MS_HIRAGANA,
-            MS_ZEN_KATA,
-            MS_HAN_KATA,
-            MS_HAN_EISU,
+    fn maps_conversion_bits_to_input_modes() {
+        for (conversion, mode) in [
+            (HIRAGANA, InputMode::Hiragana),
+            (ZEN_KATA, InputMode::FullwidthKatakana),
+            (HAN_KATA, InputMode::HalfwidthKatakana),
+            (ZEN_EISU, InputMode::FullwidthAlnum),
+            (HAN_EISU, InputMode::HalfwidthAlnum),
+            (ROMAN_HIRAGANA, InputMode::Hiragana),
+            (ROMAN_ZEN_EISU, InputMode::FullwidthAlnum),
+            (ROMAN_HAN_EISU, InputMode::HalfwidthAlnum),
         ] {
-            assert!(!state(true, mode).is_fullwidth_alnum(), "{mode:#x}");
+            assert_eq!(state(true, conversion).mode(), mode, "{conversion:#x}");
         }
     }
 
     #[test]
-    fn closed_ime_is_never_fullwidth_alnum() {
-        assert!(!state(false, COPILOT_ZEN_EISU).is_fullwidth_alnum());
+    fn closed_ime_is_off_whatever_the_conversion() {
+        assert_eq!(state(false, ZEN_EISU).mode(), InputMode::Off);
+        assert!(!state(false, ZEN_EISU).is_fullwidth_alnum());
     }
 
     #[test]
-    fn reverting_writes_halfwidth_then_hiragana_then_closes() {
-        use ImeWrite::{Conversion, Open};
+    fn halfwidth_alnum_writes_sandwich_hiragana_and_keep_other_bits() {
         assert_eq!(
-            state(true, COPILOT_ZEN_EISU).revert_writes(),
-            [
-                Conversion(ConversionMode(COPILOT_HAN_EISU)),
-                Conversion(ConversionMode(COPILOT_HIRAGANA)),
-                Open(false),
-            ]
+            state(true, ZEN_EISU).halfwidth_alnum_writes(),
+            [HAN_EISU, HIRAGANA, HAN_EISU].map(ConversionMode)
         );
         assert_eq!(
-            state(true, MS_ZEN_EISU).revert_writes(),
-            [
-                Conversion(ConversionMode(MS_HAN_EISU)),
-                Conversion(ConversionMode(MS_HIRAGANA)),
-                Open(false),
-            ]
+            state(true, ROMAN_ZEN_EISU).halfwidth_alnum_writes(),
+            [ROMAN_HAN_EISU, ROMAN_HIRAGANA, ROMAN_HAN_EISU].map(ConversionMode)
         );
     }
 }
