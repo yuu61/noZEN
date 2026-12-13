@@ -6,9 +6,7 @@
 use core::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Input::Ime::{
-    IMC_SETCONVERSIONMODE, IMC_SETOPENSTATUS, ImmGetDefaultIMEWnd,
-};
+use windows_sys::Win32::UI::Input::Ime::{IMC_SETCONVERSIONMODE, ImmGetDefaultIMEWnd};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
     SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_IME_CONTROL,
@@ -112,9 +110,5 @@ impl ImeGateway for Win32ImeGateway {
         // 成功なら 0 が返るが、IME が受け付けなかったときも 0 が返る（Copilot Keyboard で確認）
         isize::try_from(conversion.0)
             .is_ok_and(|value| Self::send(target, IMC_SETCONVERSIONMODE, value) == Some(0))
-    }
-
-    fn write_open(&self, target: ImeWindow, open: bool) -> bool {
-        Self::send(target, IMC_SETOPENSTATUS, isize::from(open)) == Some(0)
     }
 }

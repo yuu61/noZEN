@@ -3,5 +3,5 @@
 mod report;
 mod test_edit;
 
-pub use report::{describe_outcome, describe_state};
-pub use test_edit::TestEdit;
+pub use report::{describe_state, mode_name};
+pub use test_edit::{Modifier, TestEdit};

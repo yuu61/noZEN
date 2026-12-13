@@ -9,11 +9,11 @@ use std::thread;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::Ime::{
-    CPS_CANCEL, GCS_COMPSTR, IMC_SETOPENSTATUS, ImmGetCompositionStringW, ImmGetContext,
-    ImmGetDefaultIMEWnd, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR,
+    CPS_CANCEL, GCS_COMPSTR, IMC_SETCONVERSIONMODE, IMC_SETOPENSTATUS, ImmGetCompositionStringW,
+    ImmGetContext, ImmGetDefaultIMEWnd, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_SHIFT,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DestroyWindow, DispatchMessageW, GetClassNameW,
@@ -111,10 +111,22 @@ impl TestEdit {
         unsafe { ImmGetDefaultIMEWnd(self.hwnd) }
     }
 
-    /// 入力欄の IME をオフにする（後片付け）。フォーカスに関係なく、この入力欄の IME に直接送る。
-    pub fn close_ime(&self) {
+    /// 入力欄の IME をオン・オフする。フォーカスに関係なく、この入力欄の IME に直接送る。
+    pub fn set_ime_open(&self, open: bool) {
+        self.control(IMC_SETOPENSTATUS, isize::from(open));
+    }
+
+    /// 入力欄の IME の変換モードを書き込む。フォーカスに関係なく、この入力欄の IME に直接送る。
+    pub fn set_ime_conversion(&self, conversion: u32) {
+        if let Ok(value) = isize::try_from(conversion) {
+            self.control(IMC_SETCONVERSIONMODE, value);
+        }
+    }
+
+    /// 入力欄の既定 IME ウィンドウに `WM_IME_CONTROL` を送る。
+    fn control(&self, command: u32, value: isize) {
         let ime = self.ime_window();
-        let Ok(command) = usize::try_from(IMC_SETOPENSTATUS) else {
+        let Ok(wparam) = usize::try_from(command) else {
             return;
         };
         if ime.is_null() {
@@ -126,8 +138,8 @@ impl TestEdit {
             SendMessageTimeoutW(
                 ime,
                 WM_IME_CONTROL,
-                command,
-                0,
+                wparam,
+                value,
                 SMTO_ABORTIFHUNG,
                 200,
                 &raw mut result,
@@ -177,42 +189,42 @@ impl TestEdit {
         self.has_focus()
     }
 
-    /// キーを送る。フォーカスが外れていたら送らずに失敗する。
-    pub fn press(&self, vk: u16, shift: bool) -> Result<(), String> {
-        self.press_then_wait(vk, shift, Duration::from_millis(60))
-    }
-
-    /// キーを送ってから `wait` だけ待つ。フォーカスが外れていたら送らずに失敗する。
-    pub fn press_then_wait(&self, vk: u16, shift: bool, wait: Duration) -> Result<(), String> {
+    /// キーを送る（`modifier` を押したまま `vk` を押して離す）。待たずに戻る。
+    /// フォーカスが外れていたら送らずに失敗する。
+    pub fn press(&self, vk: u16, modifier: Modifier) -> Result<(), String> {
         if !self.has_focus() {
             return Err(format!(
                 "フォーカスがテスト用の入力欄から外れたので中止（前面: {}）",
                 Self::foreground_class()
             ));
         }
-        let mut inputs = Vec::new();
-        if shift {
-            inputs.push(key_input(VK_SHIFT, false));
-        }
+        let held = match modifier {
+            Modifier::Plain => None,
+            Modifier::Shift => Some(VK_SHIFT),
+            Modifier::Alt => Some(VK_MENU),
+        };
+        let mut inputs = Vec::with_capacity(4);
+        inputs.extend(held.map(|key| key_input(key, false)));
         inputs.push(key_input(vk, false));
         inputs.push(key_input(vk, true));
-        if shift {
-            inputs.push(key_input(VK_SHIFT, true));
-        }
+        inputs.extend(held.map(|key| key_input(key, true)));
         let count = u32::try_from(inputs.len()).map_err(|error| error.to_string())?;
         let size = i32::try_from(size_of::<INPUT>()).map_err(|error| error.to_string())?;
         // SAFETY: inputs は count 個の INPUT で、呼び出しの間生きている。size は INPUT 1 個の大きさ。
         unsafe { SendInput(count, inputs.as_ptr(), size) };
-        thread::sleep(wait);
         Ok(())
     }
+}
 
-    /// 「a」を打ち、入力欄の (確定済みの文字列, 未確定の文字列) を返す。
-    pub fn type_a(&self) -> Result<Text, String> {
-        self.press(u16::from(b'A'), false)?;
-        thread::sleep(Duration::from_millis(150));
-        self.text()
-    }
+/// キーと一緒に押したままにする修飾キー。
+#[derive(Clone, Copy, Debug)]
+pub enum Modifier {
+    /// なし
+    Plain,
+    /// Shift
+    Shift,
+    /// Alt
+    Alt,
 }
 
 /// キーを 1 回押す、または離す入力。

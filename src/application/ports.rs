@@ -11,6 +11,4 @@ pub trait ImeGateway {
     fn read(&self, target: Self::Target) -> Option<ImeState>;
     /// 書き込みを届けられたら true。IME が受け付けたかどうかは、読み直さないと分からない。
     fn write_conversion(&self, target: Self::Target, conversion: ConversionMode) -> bool;
-    /// 書き込みを届けられたら true。
-    fn write_open(&self, target: Self::Target, open: bool) -> bool;
 }

@@ -1,34 +1,34 @@
-//! 全角英数を半角英数に戻すユースケース。
+//! 入力モードが全角英数字に切り替わったら半角英数字に切り替えるユースケース。
 
 use super::ImeGateway;
-use crate::domain::{FullwidthDetector, ImeState, ImeWrite, Verdict};
+use crate::domain::{ImeState, InputMode, ModeSwitchDetector};
 
 /// `tick` 1 回の結果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// 相手がいない、読めない、または全角英数ではない
+    /// 相手がいない、読めない、または全角英数字への切り替わりではない
     Idle,
-    /// 全角英数を観測したが、まだ戻していない
-    Pending,
-    /// 半角英数に戻す書き込みを送った。効いたかは次の観測で分かる
+    /// 全角英数字への切り替わりを見て、半角英数字への書き込みを送った
     Reverted { before: ImeState },
-    /// 書き込みを届けられなかった
+    /// 全角英数字への切り替わりを見たが、書き込みを届けられなかった
     Failed { before: ImeState },
 }
 
-/// フォーカスのあるウィンドウの IME が全角英数なら半角英数に戻す。
+/// フォーカスのあるウィンドウの IME の入力モードが全角英数字に切り替わったら、半角英数字に切り替える。
+/// 切り替わった瞬間に 1 度だけ戻し（書き込みの中身は [`ImeState::halfwidth_alnum_writes`]）、
+/// 全角英数字のままでも戻し直さない。
 pub struct RevertFullwidthAlnum<G: ImeGateway> {
     /// IME を読み書きする手段
     gateway: G,
-    /// 戻すタイミングの判定
-    detector: FullwidthDetector<G::Target>,
+    /// 入力モードの切り替わりの判定
+    detector: ModeSwitchDetector<G::Target>,
 }
 
 impl<G: ImeGateway> RevertFullwidthAlnum<G> {
     pub fn new(gateway: G) -> Self {
         Self {
             gateway,
-            detector: FullwidthDetector::default(),
+            detector: ModeSwitchDetector::default(),
         }
     }
 
@@ -43,22 +43,17 @@ impl<G: ImeGateway> RevertFullwidthAlnum<G> {
             return Outcome::Idle;
         };
 
-        match self.detector.observe(target, &state) {
-            Verdict::Ignore => Outcome::Idle,
-            Verdict::Wait => Outcome::Pending,
-            Verdict::Revert => {
-                let delivered = state.revert_writes().iter().all(|write| match *write {
-                    ImeWrite::Conversion(conversion) => {
-                        self.gateway.write_conversion(target, conversion)
-                    }
-                    ImeWrite::Open(open) => self.gateway.write_open(target, open),
-                });
-                if delivered {
-                    Outcome::Reverted { before: state }
-                } else {
-                    Outcome::Failed { before: state }
-                }
-            }
+        if self.detector.observe(target, state.mode()) != Some(InputMode::FullwidthAlnum) {
+            return Outcome::Idle;
+        }
+        let delivered = state
+            .halfwidth_alnum_writes()
+            .iter()
+            .all(|&conversion| self.gateway.write_conversion(target, conversion));
+        if delivered {
+            Outcome::Reverted { before: state }
+        } else {
+            Outcome::Failed { before: state }
         }
     }
 }
@@ -68,57 +63,44 @@ mod tests {
     use core::cell::{Cell, RefCell};
 
     use super::*;
-    use crate::domain::{ConversionMode, REQUIRED_STREAK};
+    use crate::domain::ConversionMode;
 
-    const ZEN_EISU: u32 = 0x08;
     const HIRAGANA: u32 = 0x09;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Honors {
-        /// 書き込みをすべて受け付ける
-        All,
-        /// 全角英数からかなへの書き込みだけ拒否する（Copilot Keyboard の実測の挙動）
-        AllButKanaFromFullwidth,
-        /// 書き込みをすべて無視する
-        Nothing,
-    }
+    const ZEN_KATA: u32 = 0x0B;
+    const ZEN_EISU: u32 = 0x08;
+    const HAN_EISU: u32 = 0x00;
 
     /// 書き込みを記録する IME。
     struct FakeIme {
-        focused: Option<u32>,
+        focused: Cell<u32>,
         state: Cell<ImeState>,
-        writes: RefCell<Vec<ImeWrite>>,
-        honors: Honors,
+        writes: RefCell<Vec<ConversionMode>>,
+        /// 書き込みを受け付けるか
+        honors: bool,
+        /// 書き込みを届けられるか
         deliverable: bool,
     }
 
     impl FakeIme {
         fn new(open: bool, conversion: u32) -> Self {
             Self {
-                focused: Some(1),
+                focused: Cell::new(1),
                 state: Cell::new(ImeState {
                     open,
                     conversion: ConversionMode(conversion),
                 }),
                 writes: RefCell::default(),
-                honors: Honors::All,
+                honors: true,
                 deliverable: true,
             }
         }
 
-        fn closed_with(conversion: u32) -> ImeState {
-            ImeState {
-                open: false,
+        /// 利用者や IME 自身が入力モードを切り替える。
+        fn switch_to(&self, open: bool, conversion: u32) {
+            self.state.set(ImeState {
+                open,
                 conversion: ConversionMode(conversion),
-            }
-        }
-
-        /// 半角/全角キーでオンにしたとき
-        fn reopen(&self) -> ImeState {
-            ImeState {
-                open: true,
-                ..self.state.get()
-            }
+            });
         }
     }
 
@@ -126,36 +108,16 @@ mod tests {
         type Target = u32;
 
         fn focused_target(&self) -> Option<u32> {
-            self.focused
+            Some(self.focused.get())
         }
         fn read(&self, _: u32) -> Option<ImeState> {
             Some(self.state.get())
         }
         fn write_conversion(&self, _: u32, conversion: ConversionMode) -> bool {
-            self.writes
-                .borrow_mut()
-                .push(ImeWrite::Conversion(conversion));
-            let current = self.state.get();
-            let refuse = match self.honors {
-                Honors::All => false,
-                Honors::AllButKanaFromFullwidth => {
-                    current.is_fullwidth_alnum() && conversion.0 & ConversionMode::NATIVE != 0
-                }
-                Honors::Nothing => true,
-            };
-            if !refuse {
+            self.writes.borrow_mut().push(conversion);
+            if self.honors {
                 self.state.set(ImeState {
                     conversion,
-                    ..current
-                });
-            }
-            self.deliverable
-        }
-        fn write_open(&self, _: u32, open: bool) -> bool {
-            self.writes.borrow_mut().push(ImeWrite::Open(open));
-            if self.honors != Honors::Nothing {
-                self.state.set(ImeState {
-                    open,
                     ..self.state.get()
                 });
             }
@@ -163,101 +125,98 @@ mod tests {
         }
     }
 
-    /// `Pending` 以外が出るまで回し、(回数, 結果) を返す。
-    fn tick_until_decided(use_case: &mut RevertFullwidthAlnum<&FakeIme>) -> (u32, Outcome) {
-        (1..=1000)
-            .map(|n| (n, use_case.tick()))
-            .find(|&(_, outcome)| outcome != Outcome::Pending)
-            .unwrap()
-    }
-
     #[test]
-    fn reverts_to_ime_off_with_hiragana_for_next_open() {
-        let ime = FakeIme::new(true, ZEN_EISU);
+    fn switch_to_fullwidth_alnum_is_reverted_once_to_halfwidth_alnum() {
+        let ime = FakeIme::new(true, HIRAGANA);
         let mut use_case = RevertFullwidthAlnum::new(&ime);
+        assert_eq!(use_case.tick(), Outcome::Idle);
 
+        ime.switch_to(true, ZEN_EISU);
         let before = ime.state.get();
+        assert_eq!(use_case.tick(), Outcome::Reverted { before });
         assert_eq!(
-            tick_until_decided(&mut use_case),
-            (REQUIRED_STREAK, Outcome::Reverted { before })
+            *ime.writes.borrow(),
+            [HAN_EISU, HIRAGANA, HAN_EISU].map(ConversionMode)
         );
-        assert_eq!(*ime.writes.borrow(), before.revert_writes());
-        assert_eq!(ime.state.get(), FakeIme::closed_with(HIRAGANA));
+        // IME はオンのまま半角英数字になる
+        assert_eq!(ime.state.get().mode(), InputMode::HalfwidthAlnum);
 
-        // 戻った後は何もしない
-        for _ in 0..REQUIRED_STREAK * 2 {
+        for _ in 0_u32..4 {
             assert_eq!(use_case.tick(), Outcome::Idle);
         }
         assert_eq!(ime.writes.borrow().len(), 3);
     }
 
     #[test]
-    fn reopening_does_not_return_to_fullwidth_even_if_ime_refuses_kana_from_fullwidth() {
-        let mut ime = FakeIme::new(true, ZEN_EISU);
-        ime.honors = Honors::AllButKanaFromFullwidth;
+    fn every_new_switch_to_fullwidth_alnum_is_reverted() {
+        let ime = FakeIme::new(true, HIRAGANA);
         let mut use_case = RevertFullwidthAlnum::new(&ime);
-
-        let before = ime.state.get();
-        assert_eq!(
-            tick_until_decided(&mut use_case).1,
-            Outcome::Reverted { before }
-        );
-        assert!(!ime.state.get().open);
-        assert!(!ime.reopen().is_fullwidth_alnum());
-    }
-
-    #[test]
-    fn leaves_other_modes_alone() {
-        for (open, conversion) in [
-            (true, 0x09),
-            (true, 0x0B),
-            (true, 0x03),
-            (true, 0x00),
-            (true, 0x19),
-            (true, 0x10),
-            (false, ZEN_EISU),
-        ] {
-            let ime = FakeIme::new(open, conversion);
-            let mut use_case = RevertFullwidthAlnum::new(&ime);
-            for _ in 0..REQUIRED_STREAK * 2 {
-                assert_eq!(use_case.tick(), Outcome::Idle, "{open} {conversion:#x}");
-            }
-            assert!(ime.writes.borrow().is_empty());
+        use_case.tick();
+        for _ in 0_u32..3 {
+            ime.switch_to(true, ZEN_EISU);
+            let before = ime.state.get();
+            assert_eq!(use_case.tick(), Outcome::Reverted { before });
+            use_case.tick();
+            ime.switch_to(true, HIRAGANA);
+            use_case.tick();
         }
+        assert_eq!(ime.writes.borrow().len(), 9);
     }
 
     #[test]
-    fn does_nothing_without_focus() {
-        let mut ime = FakeIme::new(true, ZEN_EISU);
-        ime.focused = None;
+    fn does_not_keep_writing_when_the_ime_stays_fullwidth() {
+        let mut ime = FakeIme::new(true, HIRAGANA);
+        ime.honors = false;
         let mut use_case = RevertFullwidthAlnum::new(&ime);
-        for _ in 0..REQUIRED_STREAK * 2 {
+        use_case.tick();
+        ime.switch_to(true, ZEN_EISU);
+        let before = ime.state.get();
+        assert_eq!(use_case.tick(), Outcome::Reverted { before });
+        for _ in 0_u32..10 {
             assert_eq!(use_case.tick(), Outcome::Idle);
+        }
+        assert_eq!(ime.writes.borrow().len(), 3);
+    }
+
+    #[test]
+    fn fullwidth_alnum_without_a_switch_is_left_alone() {
+        let ime = FakeIme::new(true, ZEN_EISU);
+        let mut use_case = RevertFullwidthAlnum::new(&ime);
+        for _ in 0_u32..4 {
+            assert_eq!(use_case.tick(), Outcome::Idle);
+        }
+        // フォーカスが全角英数字のウィンドウへ移っただけでも書き込まない
+        ime.focused.set(2);
+        assert_eq!(use_case.tick(), Outcome::Idle);
+        assert!(ime.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn switches_to_other_modes_are_left_alone() {
+        let ime = FakeIme::new(true, HIRAGANA);
+        let mut use_case = RevertFullwidthAlnum::new(&ime);
+        use_case.tick();
+        for (open, conversion) in [
+            (true, ZEN_KATA),
+            (true, HAN_EISU),
+            (false, HAN_EISU),
+            (false, ZEN_EISU),
+            (true, HIRAGANA),
+        ] {
+            ime.switch_to(open, conversion);
+            assert_eq!(use_case.tick(), Outcome::Idle, "{open} {conversion:#x}");
         }
         assert!(ime.writes.borrow().is_empty());
     }
 
     #[test]
     fn reports_undeliverable_writes() {
-        let mut ime = FakeIme::new(true, ZEN_EISU);
-        ime.honors = Honors::Nothing;
+        let mut ime = FakeIme::new(true, HIRAGANA);
         ime.deliverable = false;
         let mut use_case = RevertFullwidthAlnum::new(&ime);
+        use_case.tick();
+        ime.switch_to(true, ZEN_EISU);
         let before = ime.state.get();
-        assert_eq!(
-            tick_until_decided(&mut use_case).1,
-            Outcome::Failed { before }
-        );
-    }
-
-    #[test]
-    fn retries_less_often_when_ime_ignores_writes() {
-        let mut ime = FakeIme::new(true, ZEN_EISU);
-        ime.honors = Honors::Nothing;
-        let mut use_case = RevertFullwidthAlnum::new(&ime);
-        let (first, _) = tick_until_decided(&mut use_case);
-        let (second, _) = tick_until_decided(&mut use_case);
-        let (third, _) = tick_until_decided(&mut use_case);
-        assert!(first < second && second < third, "{first} {second} {third}");
+        assert_eq!(use_case.tick(), Outcome::Failed { before });
     }
 }
