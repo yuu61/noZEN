@@ -1,0 +1,64 @@
+[package]
+name = "noZEN"
+version = "0.1.0"
+edition = "2024"
+# crates.io には公開しない常駐ツール。公開する場合は license と repository を足してこの行を外す
+publish = false
+description = "Windows で IME の入力モードが全角英数になったら半角英数に戻す常駐ツール"
+keywords = ["ime", "windows", "japanese", "tray"]
+categories = ["text-processing"]
+
+[lib]
+name = "nozen"
+
+[dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# examples/selftest.rs だけが使う
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+restriction = { level = "warn", priority = -1 }
+
+# restriction を丸ごと有効にする方針そのものを咎めるルール
+blanket_clippy_restriction_lints = "allow"
+
+# 対になるルールと逆を求めるため、片方を切る
+implicit_return = "allow"            # needless_return（style）と逆。末尾式で返す書き方に揃える
+question_mark_used = "allow"         # question_mark（style）と逆。? で伝播する書き方に揃える
+mod_module_files = "allow"           # self_named_module_files と逆。層ごとのディレクトリに mod.rs を置く書き方に揃える
+separated_literal_suffix = "allow"   # unseparated_literal_suffix と逆。0_u8 の書き方に揃える
+semicolon_inside_block = "allow"     # semicolon_outside_block と逆。unsafe { f() }; の書き方に揃える
+single_call_fn = "allow"             # 長い関数を分けるほど違反になり、too_many_lines と逆
+pub_use = "allow"                    # 再エクスポートを禁じると、ファイル分割が公開 API の path に漏れる
+
+# 安全性に寄与せず、コードを複雑にするだけのもの
+non_ascii_literal = "allow"                   # 日本語の UI 文言を \u{...} で書くことになる
+doc_paragraphs_missing_punctuation = "allow"  # 日本語の句点「。」を句読点と認めない
+missing_inline_in_public_items = "allow"      # 単一バイナリで LTO も効くため、#[inline] は性能にも安全にも効かない
+exhaustive_enums = "allow"                    # #[non_exhaustive] を付けると、利用側の match からも網羅性検査が消える
+exhaustive_structs = "allow"                  # 同上。main.rs や examples から構築もできなくなる
+arbitrary_source_item_ordering = "allow"      # 並べ替えるとフィールドの drop 順やビット定数の値順が意味から外れる
+float_arithmetic = "allow"                    # アイコンの角丸の描画に浮動小数を使う。整数にすると逆に桁あふれを気にすることになる
+integer_division = "allow"                    # 切り捨てを意図した割り算しかない
+integer_division_remainder_used = "allow"     # 定数時間演算が要る暗号コードのためのルール

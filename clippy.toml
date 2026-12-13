@@ -1,0 +1,5 @@
+# テストは失敗を panic で知らせるのが役目なので、unwrap・expect・添字・panic を許す
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
